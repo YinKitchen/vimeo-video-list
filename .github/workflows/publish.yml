@@ -1,0 +1,75 @@
+name: Publish scheduled Vimeo videos
+
+on:
+  schedule:
+    - cron: "17 * * * *"        # runs every hour, at 17 minutes past
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Test only (checks the Vimeo key, changes nothing)"
+        type: boolean
+        default: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make videos public when their time comes
+        env:
+          VIMEO_TOKEN: ${{ secrets.VIMEO_TOKEN }}
+          TEST_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          from datetime import datetime, timedelta, timezone
+
+          TOKEN = os.environ.get("VIMEO_TOKEN", "")
+          TEST = os.environ.get("TEST_ONLY") == "true"
+          if not TOKEN:
+              sys.exit("No VIMEO_TOKEN secret found. Add it in Settings > Secrets and variables > Actions.")
+
+          def vimeo(method, path, body=None):
+              req = urllib.request.Request("https://api.vimeo.com" + path, method=method,
+                  data=json.dumps(body).encode() if body is not None else None,
+                  headers={"Authorization": "bearer " + TOKEN,
+                           "Content-Type": "application/json",
+                           "Accept": "application/vnd.vimeo.*+json;version=3.4"})
+              with urllib.request.urlopen(req) as r:
+                  return json.loads(r.read() or b"{}")
+
+          schedule = json.load(open("schedule.json"))["comingSoon"]
+          now = datetime.now(timezone.utc)
+          problems = 0
+
+          for vid, when in schedule.items():
+              go_time = datetime.fromisoformat(when) - timedelta(hours=1)
+              try:
+                  info = vimeo("GET", f"/videos/{vid}?fields=name,privacy")
+              except urllib.error.HTTPError as e:
+                  print(f"{vid}: could not read it from Vimeo (error {e.code})"); problems += 1; continue
+              name, view = info.get("name", vid), info.get("privacy", {}).get("view")
+
+              if TEST:
+                  try:
+                      vimeo("PATCH", f"/videos/{vid}", {"name": name})   # saves the same name back, changes nothing
+                      print(f"OK  {name} ({vid}): key can edit it. Now {view}, goes public {go_time.isoformat()}")
+                  except urllib.error.HTTPError as e:
+                      print(f"NO  {name} ({vid}): key can't edit it (error {e.code})"); problems += 1
+                  continue
+
+              if now < go_time:
+                  print(f"Waiting: {name} goes public {go_time.isoformat()}")
+              elif view == "anybody":
+                  print(f"Already public: {name}")
+              else:
+                  try:
+                      vimeo("PATCH", f"/videos/{vid}", {"privacy": {"view": "anybody", "embed": "public"}})
+                      print(f"Made public: {name}")
+                  except urllib.error.HTTPError as e:
+                      print(f"Could not make {name} public (error {e.code})"); problems += 1
+
+          if problems:
+              sys.exit(f"{problems} problem(s), see above.")
+          PY
